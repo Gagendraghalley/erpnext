@@ -433,6 +433,7 @@ scheduler_events = {
 		"erpnext.buying.doctype.supplier_quotation.supplier_quotation.set_expired_status",
 		"erpnext.accounts.doctype.process_statement_of_accounts.process_statement_of_accounts.send_auto_email",
 		"erpnext.training_and_skilling.doctype.barred_desuup.barred_desuup.remove_from_barred",
+		"erpnext.training_and_skilling.office_attendance.expire_office_records",
         "erpnext.integrations.bps.download_bs",
 	],
 	"daily_long": [

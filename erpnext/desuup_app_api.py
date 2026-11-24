@@ -9,6 +9,7 @@ from erpnext.stock.utils import get_latest_stock_qty
 from erpnext.selling.doctype.online_order.online_order import get_item_variant_details
 from frappe.utils.file_manager import save_file
 from erpnext.custom_utils import _read_uploaded_file, _replace_attachment, _is_image, _is_pdf
+from erpnext.training_and_skilling import office_attendance
 import json
 import re
 
@@ -674,4 +675,34 @@ def set_deployment_conditions(desup, filter):
     filter["reg_deadline"] = getdate(now())
 
     return " and {}".format(" and ".join(additional_conditions)) if additional_conditions else ""
+
+# Office attendance: daily attendance for an office's own members (not event deployments).
+# The coordinator is the logged-in Desuup (by DS number) holding an active Office Coordinator
+# Assignment; the office always comes from that assignment, never from the request. The app shows
+# the office screens only when get_coordinator_office returns an office. The coordinator keeps the
+# member list (find, add, remove) and marks the members daily; their own day is marked on submit.
+
+@frappe.whitelist()
+def get_coordinator_office():
+    return office_attendance.get_coordinator_office(get_desuup())
+
+@frappe.whitelist()
+def get_office_desuups(date=None):
+    return office_attendance.get_office_desuups(get_desuup(), date or today())
+
+@frappe.whitelist(methods=["POST"])
+def submit_office_attendance(date, attendance_detail):
+    return office_attendance.submit_office_attendance(get_desuup(), date, attendance_detail)
+
+@frappe.whitelist()
+def find_office_desuup(query):
+    return office_attendance.find_desuup(get_desuup(), query)
+
+@frappe.whitelist(methods=["POST"])
+def add_office_member(desuup):
+    return office_attendance.add_office_member(get_desuup(), desuup)
+
+@frappe.whitelist(methods=["POST"])
+def remove_office_member(desuup):
+    return office_attendance.remove_office_member(get_desuup(), desuup)
 

@@ -1,0 +1,620 @@
+# Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and contributors
+# For license information, please see license.txt
+
+"""Office attendance: daily attendance for Desuups stationed at an office.
+
+This is not for event deployments (Desuup Deployment). The Super Admin assigns one coordinator
+per office (Office Coordinator Assignment, keyed on the coordinator's DS number; no Frappe role).
+In the mobile app the coordinator keeps the office's member list: they look a Desuup up by DS
+number or CID and add them, and remove them when they leave (an Office Posting per membership,
+read-only in the desk). A Desuup belongs to one office at a time, as a member or as a coordinator.
+Every day the coordinator marks the members Present or Absent; their own day is marked Present
+when they submit. Apart from the coordinator in the app, only the Super Admin (System Manager)
+can add, cancel or amend Office attendance, from the desk; every other path is refused.
+
+Each Present day creates one submitted Deployment Entry; the Deployment Entry's own on_submit
+adds the heart point to Desuup.heart_points, so office points land in the same history and total
+the Desuup already has. Cancelling the attendance cancels that entry, which takes the point back.
+"""
+
+import frappe
+from frappe import _
+from frappe.utils import add_days, formatdate, getdate, today
+
+OFFICE = "Office"
+OFFICE_STATUSES = ("Present", "Absent")
+HEART_POINTS_PER_DAY = 1
+EDIT_WINDOW_DAYS = 3
+SUPER_ADMIN_ROLE = "System Manager"
+
+
+def earliest_editable_date():
+	return getdate(add_days(today(), -EDIT_WINDOW_DAYS))
+
+
+def is_super_admin():
+	return SUPER_ADMIN_ROLE in frappe.get_roles()
+
+
+def get_session_desuup():
+	"""The Desuup behind the logged-in mobile app user (app logins use the CID as the user id)."""
+	return frappe.db.get_value("Desuup", {"cid_number": frappe.session.user}, "name")
+
+
+def get_posting_status(from_date, to_date, on_date=None):
+	on_date = getdate(on_date or today())
+	if getdate(from_date) > on_date:
+		return "Upcoming"
+	if to_date and getdate(to_date) < on_date:
+		return "Ended"
+	return "Active"
+
+
+def get_active_assignment(desuup, on_date=None):
+	"""The Office Coordinator Assignment giving this Desuup attendance rights on the date, if any."""
+	if not desuup:
+		return None
+	rows = frappe.db.sql(
+		"""
+		select name, branch, from_date, to_date
+		from `tabOffice Coordinator Assignment`
+		where desuup = %(desuup)s and active = 1
+			and from_date <= %(on_date)s
+			and (to_date is null or to_date >= %(on_date)s)
+		order by from_date desc
+		limit 1
+		""",
+		{"desuup": desuup, "on_date": getdate(on_date or today())},
+		as_dict=True,
+	)
+	return rows[0] if rows else None
+
+
+def get_office_posting(desuup, branch, on_date):
+	"""Name of the Office Posting stationing the Desuup at this office on the date, if any."""
+	rows = frappe.db.sql(
+		"""
+		select name from `tabOffice Posting`
+		where desuup = %(desuup)s and branch = %(branch)s
+			and from_date <= %(on_date)s
+			and (to_date is null or to_date >= %(on_date)s)
+		limit 1
+		""",
+		{"desuup": desuup, "branch": branch, "on_date": getdate(on_date)},
+	)
+	return rows[0][0] if rows else None
+
+
+def get_live_memberships(desuup):
+	"""The Desuup's memberships that have not ended yet (current, or starting later), any office."""
+	return frappe.db.sql(
+		"""
+		select name, branch, from_date, to_date from `tabOffice Posting`
+		where desuup = %(desuup)s and (to_date is null or to_date >= %(today)s)
+		order by from_date
+		""",
+		{"desuup": desuup, "today": today()},
+		as_dict=True,
+	)
+
+
+def get_office_coordinator_name(branch):
+	rows = frappe.db.sql(
+		"""
+		select desuup_name from `tabOffice Coordinator Assignment`
+		where branch = %(branch)s and active = 1
+			and from_date <= %(today)s and (to_date is null or to_date >= %(today)s)
+		order by from_date desc
+		limit 1
+		""",
+		{"branch": branch, "today": today()},
+	)
+	return rows[0][0] if rows else None
+
+
+def end_membership(posting, end_date):
+	"""Close a membership on end_date, or on its last attended day if that is later. A membership
+	that would end before it started (added by mistake) is deleted instead."""
+	doc = frappe.get_doc("Office Posting", posting)
+	last_day = frappe.db.sql(
+		"""
+		select max(attendance_date) from `tabDesuup Attendance`
+		where reference_doctype = 'Office Posting' and reference_name = %(name)s and docstatus = 1
+		""",
+		{"name": posting},
+	)[0][0]
+	end_date = getdate(end_date)
+	if last_day and getdate(last_day) > end_date:
+		end_date = getdate(last_day)
+	if end_date < getdate(doc.from_date):
+		frappe.delete_doc("Office Posting", posting, ignore_permissions=True)
+		return None
+	doc.to_date = end_date
+	doc.flags.via_office_app = True
+	doc.flags.ignore_permissions = True
+	doc.save()
+	return doc
+
+
+def get_stationed_desuups(branch, on_date, exclude=None):
+	"""Desuups that Office Posting records station at this office on the date."""
+	return frappe.db.sql(
+		"""
+		select op.name as office_posting, op.desuup, d.desuup_name, d.cid_number as cid, d.gender
+		from `tabOffice Posting` op
+		inner join `tabDesuup` d on d.name = op.desuup
+		where op.branch = %(branch)s
+			and op.from_date <= %(on_date)s
+			and (op.to_date is null or op.to_date >= %(on_date)s)
+			and op.desuup != %(exclude)s
+		order by d.desuup_name
+		""",
+		{"branch": branch, "on_date": getdate(on_date), "exclude": exclude or ""},
+		as_dict=True,
+	)
+
+
+def get_marked_attendance(desuups, attendance_date):
+	if not desuups:
+		return {}
+	return {
+		row.desuup: row
+		for row in frappe.get_all(
+			"Desuup Attendance",
+			filters={"attendance_date": attendance_date, "docstatus": 1, "desuup": ("in", desuups)},
+			fields=["name", "desuup", "status", "attendance_for", "branch"],
+		)
+	}
+
+
+# Coordinator actions, called from the mobile API with the Desuup of the logged-in user.
+
+
+def check_coordinator(coordinator, attendance_date):
+	"""Return the caller's assignment. The office always comes from the assignment, never from the app."""
+	if not coordinator:
+		frappe.throw(_("No Desuup is linked to this login"), frappe.PermissionError)
+	assignment = get_active_assignment(coordinator)
+	if not assignment:
+		frappe.throw(_("You are not assigned as an office coordinator"), frappe.PermissionError)
+	if not attendance_date:
+		frappe.throw(_("Date is required"))
+
+	attendance_date = getdate(attendance_date)
+	if attendance_date > getdate(today()):
+		frappe.throw(_("Attendance cannot be marked for a future date"))
+	if attendance_date < earliest_editable_date():
+		frappe.throw(
+			_("Attendance can only be marked or changed for the last {0} days").format(EDIT_WINDOW_DAYS)
+		)
+	if attendance_date < getdate(assignment.from_date):
+		frappe.throw(
+			_("Your coordinator assignment starts on {0}").format(formatdate(assignment.from_date))
+		)
+	return assignment
+
+
+def get_coordinator_office(coordinator):
+	assignment = get_active_assignment(coordinator)
+	if not assignment:
+		return None
+	return frappe._dict(
+		assignment=assignment.name,
+		branch=assignment.branch,
+		from_date=assignment.from_date,
+		to_date=assignment.to_date,
+		earliest_date=max(getdate(assignment.from_date), earliest_editable_date()),
+		latest_date=getdate(today()),
+	)
+
+
+def get_office_desuups(coordinator, attendance_date):
+	assignment = check_coordinator(coordinator, attendance_date)
+	attendance_date = getdate(attendance_date)
+	desuups = get_stationed_desuups(assignment.branch, attendance_date, exclude=coordinator)
+	marked = get_marked_attendance([d.desuup for d in desuups] + [coordinator], attendance_date)
+
+	for d in desuups:
+		att = marked.get(d.desuup)
+		d.attendance_name = att.name if att else None
+		d.attendance_status = att.status if att else None
+		# a day already marked by another process (e.g. a training) cannot be changed from here
+		d.editable = not att or (att.attendance_for == OFFICE and att.branch == assignment.branch)
+
+	# added already but joining on a later day (they were leaving another office): shown, not markable yet
+	upcoming = frappe.db.sql(
+		"""
+		select op.desuup, d.desuup_name, op.from_date as joins_on
+		from `tabOffice Posting` op
+		inner join `tabDesuup` d on d.name = op.desuup
+		where op.branch = %(branch)s and op.from_date > %(on_date)s
+			and (op.to_date is null or op.to_date >= op.from_date)
+		order by op.from_date, d.desuup_name
+		""",
+		{"branch": assignment.branch, "on_date": attendance_date},
+		as_dict=True,
+	)
+
+	own = marked.get(coordinator)
+	return frappe._dict(
+		branch=assignment.branch,
+		date=attendance_date,
+		desuups=desuups,
+		upcoming=upcoming,
+		# the coordinator is not in the list: their own day is marked Present when they submit
+		coordinator=frappe._dict(
+			desuup=coordinator,
+			attendance_name=own.name if own else None,
+			attendance_status=own.status if own else None,
+		),
+	)
+
+
+# Member list, kept by the coordinator in the app
+
+
+def find_desuup(coordinator, query):
+	"""Look a Desuup up by exact DS number or CID, for the coordinator's Add screen."""
+	assignment = check_coordinator(coordinator, today())
+	# spaces typed by mistake are dropped; matching ignores upper/lower case
+	query = "".join((query or "").split())
+	if not query:
+		frappe.throw(_("Enter a DS number or CID"), title=_("Details Required"))
+
+	# a CID is digits only; every DS number has letters, e.g. DS(65)26-1065
+	is_cid = query.isdigit()
+	fields = ["name", "desuup_name", "cid_number", "gender", "status", "batch_number", "dzongkhag", "photo"]
+	desuup = frappe.db.get_value(
+		"Desuup", {"cid_number": query} if is_cid else {"name": query}, fields, as_dict=True
+	)
+	if not desuup:
+		if is_cid:
+			frappe.throw(
+				_("No Desuup found with CID {0}. Check the CID and try again.").format(query),
+				title=_("Desuup Not Found"),
+			)
+		frappe.throw(
+			_("No Desuup found with DS number {0}. Check the DS number, including the brackets and dash, and try again.").format(
+				query
+			),
+			title=_("Desuup Not Found"),
+		)
+
+	check = get_add_check(desuup.name, assignment.branch, coordinator)
+	if check.elsewhere:
+		# active in another office: the lookup itself is refused, with who has to act
+		frappe.throw(check.elsewhere, title=_("Active in Another Office"))
+	return frappe._dict(
+		desuup=desuup.name,
+		desuup_name=desuup.desuup_name,
+		cid=desuup.cid_number,
+		gender=desuup.gender,
+		status=desuup.status,
+		batch=desuup.batch_number,
+		dzongkhag=desuup.dzongkhag,
+		photo=desuup.photo,
+		can_add=not check.reason,
+		reason=check.reason,
+		joins_on=check.joins_on,
+	)
+
+
+def get_add_check(desuup, branch, coordinator):
+	"""Can the coordinator of `branch` add this Desuup, and from which day? A Desuup is active in one
+	office at a time, as a member or as a coordinator. Returns:
+	- elsewhere: message when they are active in another office (blocks the lookup and the add)
+	- reason: message when they cannot be added for another reason (blocks the add)
+	- joins_on: the day they would join; later than today when another office has removed them
+	  but they stay on its list until the end of a day already marked there"""
+	info = frappe.db.get_value("Desuup", desuup, ["desuup_name", "status"], as_dict=True)
+	label = f"{info.desuup_name} ({desuup})"
+	check = frappe._dict(elsewhere=None, reason=None, joins_on=getdate(today()))
+
+	if desuup == coordinator:
+		check.reason = _("You are this office's coordinator, so your own attendance is marked automatically")
+		return check
+
+	coordinating = get_active_assignment(desuup)
+	if coordinating and coordinating.branch != branch:
+		check.elsewhere = _(
+			"{0} is the coordinator of {1}, so they cannot be added to another office. Ask the Super Admin to end that assignment first."
+		).format(label, coordinating.branch)
+		return check
+
+	for membership in get_live_memberships(desuup):
+		if membership.branch == branch:
+			if not membership.to_date:
+				check.reason = _("{0} is already a member of your office").format(label)
+			# otherwise they were removed from this office: adding them again reopens it
+			continue
+		if not membership.to_date:
+			office_coordinator = get_office_coordinator_name(membership.branch)
+			if office_coordinator:
+				check.elsewhere = _(
+					"{0} is currently active in {1}. Ask {1}'s coordinator, {2}, to remove them from that office first."
+				).format(label, membership.branch, office_coordinator)
+			else:
+				check.elsewhere = _(
+					"{0} is currently active in {1}, which has no coordinator at present. Ask the Super Admin to remove them from that office first."
+				).format(label, membership.branch)
+			return check
+		# removed from that office, on its list until to_date: they can join here the day after
+		check.joins_on = max(check.joins_on, getdate(add_days(membership.to_date, 1)))
+
+	if not check.reason and info.status == "Expired":
+		check.reason = _("{0} has status Expired, so they cannot be added").format(label)
+	return check
+
+
+def add_office_member(coordinator, desuup):
+	assignment = check_coordinator(coordinator, today())
+	if not desuup or not frappe.db.exists("Desuup", desuup):
+		frappe.throw(_("Desuup {0} not found").format(desuup))
+	check = get_add_check(desuup, assignment.branch, coordinator)
+	if check.elsewhere or check.reason:
+		frappe.throw(check.elsewhere or check.reason, title=_("Cannot Add"))
+
+	# removed from this office by mistake earlier: reopen that membership rather than start a second one
+	reopened = None
+	if check.joins_on == getdate(today()):
+		reopened = frappe.db.get_value(
+			"Office Posting",
+			{"desuup": desuup, "branch": assignment.branch, "to_date": (">=", add_days(today(), -1))},
+			"name",
+		)
+	if reopened:
+		posting = frappe.get_doc("Office Posting", reopened)
+		posting.to_date = None
+		posting.removed_by = None
+	else:
+		posting = frappe.get_doc(
+			{
+				"doctype": "Office Posting",
+				"desuup": desuup,
+				"branch": assignment.branch,
+				"from_date": check.joins_on,
+				"added_by": coordinator,
+			}
+		)
+	posting.flags.via_office_app = True
+	posting.flags.ignore_permissions = True
+	posting.save()
+	return frappe._dict(desuup=desuup, desuup_name=posting.desuup_name, branch=posting.branch, from_date=posting.from_date)
+
+
+def remove_office_member(coordinator, desuup):
+	"""The member left the office: they drop off the list from today, or from tomorrow if today is
+	already marked for them. Their past attendance and heart points stay."""
+	assignment = check_coordinator(coordinator, today())
+	# a current member, or one added to join on a later day (that membership is simply deleted)
+	posting = get_office_posting(desuup, assignment.branch, today()) or frappe.db.get_value(
+		"Office Posting",
+		{"desuup": desuup, "branch": assignment.branch, "from_date": (">", today()), "to_date": ("is", "not set")},
+		"name",
+	)
+	if not posting:
+		frappe.throw(_("{0} is not a member of {1}").format(desuup, assignment.branch))
+	frappe.db.set_value("Office Posting", posting, "removed_by", coordinator, update_modified=False)
+	ended = end_membership(posting, add_days(today(), -1))
+	return frappe._dict(desuup=desuup, branch=assignment.branch, last_day=ended.to_date if ended else None)
+
+
+def submit_office_attendance(coordinator, attendance_date, attendance_detail):
+	assignment = check_coordinator(coordinator, attendance_date)
+	attendance_date = getdate(attendance_date)
+
+	rows = frappe.parse_json(attendance_detail) if isinstance(attendance_detail, str) else attendance_detail
+	if not isinstance(rows, list):
+		frappe.throw(_("Attendance details are required"))
+	if any(not isinstance(row, dict) for row in rows):
+		frappe.throw(_("Invalid attendance details"))
+	# the coordinator's own day is handled below, whatever the app sent for it
+	rows = [row for row in rows if row.get("desuup") != coordinator]
+
+	# check every row before saving any, so one bad row does not leave half a day marked
+	stationed = {d.desuup for d in get_stationed_desuups(assignment.branch, attendance_date, exclude=coordinator)}
+	seen = set()
+	for row in rows:
+		desuup, status = row.get("desuup"), row.get("status")
+		if desuup not in stationed:
+			frappe.throw(
+				_("{0} is not a member of {1} on {2}").format(
+					desuup, assignment.branch, formatdate(attendance_date)
+				)
+			)
+		if status not in OFFICE_STATUSES:
+			frappe.throw(_("Status for {0} must be Present or Absent").format(desuup))
+		if desuup in seen:
+			frappe.throw(_("{0} appears more than once").format(desuup))
+		seen.add(desuup)
+
+	results = [
+		save_office_attendance(row["desuup"], row["status"], attendance_date, assignment.branch, coordinator)
+		for row in rows
+	]
+	return frappe._dict(
+		branch=assignment.branch,
+		date=attendance_date,
+		results=results,
+		coordinator=mark_coordinator_present(coordinator, attendance_date, assignment.branch),
+	)
+
+
+def mark_coordinator_present(coordinator, attendance_date, branch):
+	"""The coordinator is at the office when they take attendance, so their own day is marked
+	Present the first time they submit for that date. An existing record for the day (for example a
+	Super Admin correction) is left as it is."""
+	existing = frappe.db.get_value(
+		"Desuup Attendance",
+		{"desuup": coordinator, "attendance_date": attendance_date, "docstatus": 1},
+		["name", "status"],
+		as_dict=True,
+	)
+	if existing:
+		return frappe._dict(desuup=coordinator, status=existing.status, attendance=existing.name, action="unchanged")
+	return save_office_attendance(coordinator, "Present", attendance_date, branch, coordinator)
+
+
+def save_office_attendance(desuup, status, attendance_date, branch, coordinator):
+	"""Create the day's record. A changed status cancels the old record, which reverses its heart
+	point, and amends it with the new status."""
+	existing = frappe.db.get_value(
+		"Desuup Attendance",
+		{"desuup": desuup, "attendance_date": attendance_date, "docstatus": 1},
+		["name", "status", "attendance_for", "branch"],
+		as_dict=True,
+	)
+	if existing:
+		if existing.attendance_for != OFFICE or existing.branch != branch:
+			frappe.throw(
+				_("{0} already has attendance on {1} from another record: {2}").format(
+					desuup, formatdate(attendance_date), existing.name
+				)
+			)
+		if existing.status == status:
+			return frappe._dict(desuup=desuup, status=status, attendance=existing.name, action="unchanged")
+		old = frappe.get_doc("Desuup Attendance", existing.name)
+		old.flags.ignore_permissions = True
+		old.flags.via_office_app = True
+		old.cancel()
+
+	attendance = frappe.get_doc(
+		{
+			"doctype": "Desuup Attendance",
+			"desuup": desuup,
+			"attendance_date": attendance_date,
+			"attendance_for": OFFICE,
+			"status": status,
+			"branch": branch,
+			"marked_by": coordinator,
+			"company": frappe.db.get_value("Desuup", desuup, "company")
+			or frappe.db.get_value("Branch", branch, "company"),
+			"amended_from": existing.name if existing else None,
+		}
+	)
+	attendance.flags.ignore_permissions = True
+	attendance.flags.via_office_app = True
+	attendance.insert()
+	attendance.submit()
+	return frappe._dict(
+		desuup=desuup,
+		status=status,
+		attendance=attendance.name,
+		action="changed" if existing else "created",
+	)
+
+
+# Desuup Attendance hooks. They run only for attendance_for == "Office".
+
+
+def check_office_access(doc):
+	"""Office attendance earns heart points, so it may come only from the coordinator through the
+	mobile API, or from the Super Admin in the desk. (`flags` cannot be set from a request payload;
+	Frappe treats it as a reserved key.)"""
+	if doc.flags.via_office_app or is_super_admin():
+		return
+	frappe.throw(
+		_("Office attendance is taken by the office's coordinator in the mobile app, or corrected by the Super Admin"),
+		frappe.PermissionError,
+	)
+
+
+def validate_office_attendance(doc):
+	check_office_access(doc)
+	if doc.status not in OFFICE_STATUSES:
+		frappe.throw(_("Office attendance can only be Present or Absent"))
+	if not doc.branch:
+		frappe.throw(_("Branch is mandatory for Office attendance"))
+
+	if doc.flags.via_office_app:
+		# the logged-in Desuup (by DS number) must be this office's coordinator, whatever the app sent
+		coordinator = get_session_desuup()
+		assignment = get_active_assignment(coordinator)
+		if not assignment or assignment.branch != doc.branch or doc.marked_by != coordinator:
+			frappe.throw(_("Only the office's coordinator can mark Office attendance"), frappe.PermissionError)
+		if getdate(doc.attendance_date) < earliest_editable_date():
+			frappe.throw(
+				_("Attendance can only be marked or changed for the last {0} days").format(EDIT_WINDOW_DAYS)
+			)
+	else:
+		# Super Admin in the desk: no date window, and the record shows no coordinator marked it
+		doc.marked_by = None
+
+	# a member of this office that day, or the office's own coordinator that day
+	posting = get_office_posting(doc.desuup, doc.branch, doc.attendance_date)
+	if posting:
+		doc.reference_doctype, doc.reference_name = "Office Posting", posting
+		return
+	assignment = get_active_assignment(doc.desuup, doc.attendance_date)
+	if assignment and assignment.branch == doc.branch:
+		doc.reference_doctype, doc.reference_name = "Office Coordinator Assignment", assignment.name
+		return
+	frappe.throw(
+		_("{0} is not a member of {1} on {2}").format(doc.desuup, doc.branch, formatdate(doc.attendance_date))
+	)
+
+
+def add_heart_point(doc):
+	"""One submitted Deployment Entry per Present day; its on_submit adds the point to Desuup.heart_points."""
+	if doc.status != "Present":
+		return
+	if frappe.db.exists("Deployment Entry", {"desuup_attendance": doc.name, "docstatus": 1}):
+		return
+
+	entry = frappe.get_doc(
+		{
+			"doctype": "Deployment Entry",
+			"desuup": doc.desuup,
+			"type_of_deployment": OFFICE,
+			"branch": doc.branch,
+			"attendance_date": doc.attendance_date,
+			"desuup_attendance": doc.name,
+			"start_date": doc.attendance_date,
+			"end_date": doc.attendance_date,
+			"days_attended": 1,
+			"heart_points": HEART_POINTS_PER_DAY,
+			"code": doc.branch,
+			"description": f"Office Attendance - {doc.branch}",
+		}
+	)
+	entry.flags.ignore_permissions = True
+	entry.insert()
+	entry.submit()
+
+
+def remove_heart_point(doc):
+	"""Cancel the day's Deployment Entry; its on_cancel takes the point back off Desuup.heart_points."""
+	for name in frappe.get_all(
+		"Deployment Entry", filters={"desuup_attendance": doc.name, "docstatus": 1}, pluck="name"
+	):
+		entry = frappe.get_doc("Deployment Entry", name)
+		entry.flags.ignore_permissions = True
+		entry.cancel()
+
+
+# Scheduler
+
+
+def expire_office_records():
+	"""Daily: switch off coordinator assignments past their To Date and refresh Office Posting status.
+	Access already stops on the To Date because every API call checks the dates; this keeps the
+	Active flag and the list views accurate."""
+	frappe.db.sql(
+		"""
+		update `tabOffice Coordinator Assignment`
+		set active = 0
+		where active = 1 and to_date is not null and to_date < %(today)s
+		""",
+		{"today": today()},
+	)
+	frappe.db.sql(
+		"""
+		update `tabOffice Posting`
+		set status = case
+			when from_date > %(today)s then 'Upcoming'
+			when to_date is not null and to_date < %(today)s then 'Ended'
+			else 'Active'
+		end
+		""",
+		{"today": today()},
+	)
