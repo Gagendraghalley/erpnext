@@ -54,6 +54,10 @@ class OnlineOrder(Document):
             create_message(self, self.desuup, "Your order is ready for pickup")
 
     # Added by Gagen
+    def before_cancel(self):
+        create_message(self, self.desuup, "Your order {0} has been cancelled. Please contact the store for details.".format(self.name))
+
+    # Added by Gagen
     def on_cancel(self):
         self.ignore_linked_doctypes = ("Message",)
 
