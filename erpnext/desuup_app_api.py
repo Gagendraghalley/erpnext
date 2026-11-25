@@ -196,7 +196,12 @@ def submit_attendance(deployment, date, attendance_detail):
             att.docstatus = 1
             att.save(ignore_permissions=True)
         else:
-            att = frappe.get_doc("Desuup Attendance", n)
+            # name comes from the app: only this deployment's record for this Desuup may be changed here
+            att = frappe.get_doc("Desuup Attendance", name)
+            if (att.reference_doctype, att.reference_name, att.desuup, att.docstatus) != ("Desuup Deployment", deployment, d, 1):
+                frappe.throw(_("{0} is not {1}'s attendance for this deployment").format(name, d))
+            if s not in ("Present", "Absent", "On Leave", "Half Day"):
+                frappe.throw(_("Invalid attendance status {0}").format(s))
             att.db_set("status", s)
 
 @frappe.whitelist()
