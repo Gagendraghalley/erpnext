@@ -1,6 +1,7 @@
-# Add a "Deployment Settings" link to the Deployment Management card of the Desuup Management
-# workspace. That workspace exists only in the database, so the link is added here rather than in a
-# workspace file. Training and payment settings (Desuup Settings) stay in the Training And Skilling
+# Add "Deployment Attendance" (the report of attendance the Gojays mark in the app) and "Deployment
+# Settings" links to the Deployment Management card of the Desuup Management workspace. That
+# workspace exists only in the database, so the links are added here rather than in a workspace
+# file. Training and payment settings (Desuup Settings) stay in the Training And Skilling
 # workspace. The approval workflow is shown on Deployment Settings' Workflow tab, so the card has no
 # Workflow link (that list holds every workflow in the system).
 
@@ -9,6 +10,7 @@ import frappe
 WORKSPACE = "Desuup Management"
 CARD = "Deployment Management"
 LINKS = [
+	("Deployment Attendance", "Report", "Deployment Attendance"),
 	("Deployment Settings", "DocType", "Deployment Settings"),
 ]
 # targets an earlier version of this patch linked, removed again on a re-run
@@ -32,7 +34,7 @@ def execute():
 	card_links = [r for r in rows[card_at + 1 : card_end] if (r["link_type"], r["link_to"]) not in targets]
 	new_links = [
 		{"type": "Link", "label": label, "link_type": link_type, "link_to": link_to,
-			"is_query_report": 0, "hidden": 0, "onboard": 0, "link_count": 0}
+			"is_query_report": 1 if link_type == "Report" else 0, "hidden": 0, "onboard": 0, "link_count": 0}
 		for label, link_type, link_to in LINKS
 	]
 	rows[card_at]["link_count"] = len(card_links) + len(new_links)
