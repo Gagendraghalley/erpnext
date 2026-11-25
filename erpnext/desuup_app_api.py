@@ -706,3 +706,8 @@ def add_office_member(desuup):
 def remove_office_member(desuup):
     return office_attendance.remove_office_member(get_desuup(), desuup)
 
+@frappe.whitelist(methods=["GET"])
+def get_office_member_photo(desuup, v=None):
+    # the link comes from get_office_desuups or find_office_desuup; v is only the app's cache key
+    office_attendance.send_member_photo(get_desuup(), desuup)
+

@@ -23,10 +23,15 @@ Permissions on Dzongkhags, an office's dzongkhag being the one set on its Branch
 Coordinators only view; the role's rights are ordinary role permissions (Role Permissions Manager).
 """
 
+import hashlib
+import os
+import re
+from urllib.parse import unquote, urlencode, urlparse
+
 import frappe
 from frappe import _
 from frappe.core.doctype.user_permission.user_permission import get_user_permissions
-from frappe.utils import add_days, formatdate, getdate, today
+from frappe.utils import add_days, formatdate, getdate, get_url, today
 
 OFFICE = "Office"
 OFFICE_STATUSES = ("Present", "Absent")
@@ -34,6 +39,12 @@ HEART_POINTS_PER_DAY = 1
 EDIT_WINDOW_DAYS = 3
 SUPER_ADMIN_ROLE = "System Manager"
 DZONGKHAG_COORDINATOR_ROLE = "Dzongkhag Coordinator"
+# the app loads member photos from this endpoint (desuup_app_api.get_office_member_photo)
+MEMBER_PHOTO_URL = "/api/method/erpnext.desuup_app_api.get_office_member_photo"
+PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
+IMG_SRC = re.compile(r"""src\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+# after find_desuup shows a Desuup, the coordinator may load their photo for this long
+FOUND_PHOTO_SECONDS = 60 * 60
 
 
 def earliest_editable_date():
@@ -243,6 +254,11 @@ def get_office_desuups(coordinator, attendance_date):
 		as_dict=True,
 	)
 
+	# one query for the whole list; Desuups without a photo on this site get None
+	photo_links = get_member_photo_links([row.desuup for row in desuups + upcoming])
+	for row in desuups + upcoming:
+		row.photo = photo_links.get(row.desuup)
+
 	own = marked.get(coordinator)
 	return frappe._dict(
 		branch=assignment.branch,
@@ -256,6 +272,87 @@ def get_office_desuups(coordinator, attendance_date):
 			attendance_status=own.status if own else None,
 		),
 	)
+
+
+# Member photos. The app gets a link per member from get_office_desuups and loads it with its token;
+# the photo is sent only to the coordinator of an office the member belongs to.
+
+
+def photo_file_url(value):
+	"""The File url in a Desuup's photo field, or None. The field can hold a path
+	(/private/files/x.jpg), a full URL on this site, or an <img src="..."> tag. Only image files
+	on this site count."""
+	value = (value or "").strip()
+	match = IMG_SRC.search(value)
+	if match:
+		value = match.group(1)
+	parsed = urlparse(value)
+	if parsed.netloc and parsed.netloc != urlparse(get_url()).netloc:
+		return None
+	path = unquote(parsed.path)
+	if not path.startswith(("/files/", "/private/files/")) or ".." in path.split("/"):
+		return None
+	if os.path.splitext(path)[1].lower() not in PHOTO_TYPES:
+		return None
+	return path
+
+
+def member_photo_link(desuup, file_url):
+	"""The link the app loads the photo from, or None when there is no photo."""
+	if not file_url:
+		return None
+	return MEMBER_PHOTO_URL + "?" + urlencode(
+		# v changes when the photo changes, so the app does not show an old cached one
+		{"desuup": desuup, "v": hashlib.sha1(file_url.encode()).hexdigest()[:10]}
+	)
+
+
+def get_member_photo_links(desuups):
+	"""{desuup: photo link} for a list, in one query. Desuups without a photo here are left out."""
+	if not desuups:
+		return {}
+	rows = frappe.get_all("Desuup", filters={"name": ("in", list(set(desuups)))}, fields=["name", "photo"])
+	return {row.name: member_photo_link(row.name, photo_file_url(row.photo)) for row in rows}
+
+
+def found_photo_key(desuup):
+	# per login, so only the coordinator who looked the Desuup up may load the photo
+	return f"office_found_photo:{frappe.session.user}:{desuup}"
+
+
+def allow_found_photo(desuup):
+	frappe.cache().set_value(found_photo_key(desuup), 1, expires_in_sec=FOUND_PHOTO_SECONDS)
+
+
+def found_photo_allowed(desuup):
+	# expires=True reads Redis every time: an expiring key is never copied into the request's local cache
+	return bool(frappe.cache().get_value(found_photo_key(desuup), expires=True))
+
+
+def send_member_photo(coordinator, desuup):
+	"""Send a Desuup's photo to the coordinator of an office they belong to (current, upcoming or
+	past membership, so past attendance shows photos too), or who looked them up with find_desuup in
+	the last hour. Anyone who is not a coordinator gets 403; any other Desuup gets the same 404 as
+	one with no photo, so nothing is revealed. Only the image on the Desuup's own record can be
+	sent, never another file."""
+	assignment = check_coordinator(coordinator, today())
+	is_member = desuup and frappe.db.exists("Office Posting", {"desuup": desuup, "branch": assignment.branch})
+	if not is_member and not (desuup and found_photo_allowed(desuup)):
+		raise frappe.DoesNotExistError(_("No photo"))
+
+	file_url = photo_file_url(frappe.db.get_value("Desuup", desuup, "photo"))
+	file_name = file_url and frappe.db.get_value("File", {"file_url": file_url}, "name")
+	if not file_name:
+		raise frappe.DoesNotExistError(_("No photo"))
+	path = frappe.get_doc("File", file_name).get_full_path()
+	if not os.path.isfile(path):
+		raise frappe.DoesNotExistError(_("No photo"))
+
+	with open(path, "rb") as f:
+		frappe.local.response.filecontent = f.read()
+	frappe.local.response.filename = "photo" + os.path.splitext(file_url)[1].lower()
+	# an attachment, so a browser never renders it on the ERP domain
+	frappe.local.response.type = "download"
 
 
 # Member list, kept by the coordinator in the app
@@ -292,6 +389,11 @@ def find_desuup(coordinator, query):
 	if check.elsewhere:
 		# active in another office: the lookup itself is refused, with who has to act
 		frappe.throw(check.elsewhere, title=_("Active in Another Office"))
+
+	# shown to this coordinator now, so they may load the photo for a while even before adding them
+	photo_url = photo_file_url(desuup.photo)
+	if photo_url:
+		allow_found_photo(desuup.name)
 	return frappe._dict(
 		desuup=desuup.name,
 		desuup_name=desuup.desuup_name,
@@ -300,7 +402,7 @@ def find_desuup(coordinator, query):
 		status=desuup.status,
 		batch=desuup.batch_number,
 		dzongkhag=desuup.dzongkhag,
-		photo=desuup.photo,
+		photo=member_photo_link(desuup.name, photo_url),
 		can_add=not check.reason,
 		reason=check.reason,
 		joins_on=check.joins_on,
