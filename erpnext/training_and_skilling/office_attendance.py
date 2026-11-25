@@ -15,10 +15,17 @@ can add, cancel or amend Office attendance, from the desk; every other path is r
 Each Present day creates one submitted Deployment Entry; the Deployment Entry's own on_submit
 adds the heart point to Desuup.heart_points, so office points land in the same history and total
 the Desuup already has. Cancelling the attendance cancels that entry, which takes the point back.
+
+In the desk, the Coordinator Assignment list and the office reports are open to the Super Admin,
+who sees every office and can filter by dzongkhag and office, and to the Dzongkhag Coordinator
+role, which sees only the offices of its own dzongkhags: the dzongkhags in the user's User
+Permissions on Dzongkhags, an office's dzongkhag being the one set on its Branch. Dzongkhag
+Coordinators only view; the role's rights are ordinary role permissions (Role Permissions Manager).
 """
 
 import frappe
 from frappe import _
+from frappe.core.doctype.user_permission.user_permission import get_user_permissions
 from frappe.utils import add_days, formatdate, getdate, today
 
 OFFICE = "Office"
@@ -26,14 +33,15 @@ OFFICE_STATUSES = ("Present", "Absent")
 HEART_POINTS_PER_DAY = 1
 EDIT_WINDOW_DAYS = 3
 SUPER_ADMIN_ROLE = "System Manager"
+DZONGKHAG_COORDINATOR_ROLE = "Dzongkhag Coordinator"
 
 
 def earliest_editable_date():
 	return getdate(add_days(today(), -EDIT_WINDOW_DAYS))
 
 
-def is_super_admin():
-	return SUPER_ADMIN_ROLE in frappe.get_roles()
+def is_super_admin(user=None):
+	return SUPER_ADMIN_ROLE in frappe.get_roles(user)
 
 
 def get_session_desuup():
@@ -589,7 +597,166 @@ def remove_heart_point(doc):
 	):
 		entry = frappe.get_doc("Deployment Entry", name)
 		entry.flags.ignore_permissions = True
+		# nothing can block this cancel: the only link to a Deployment Entry is its own amendment, which
+		# cannot be submitted while this entry is. Skipping Frappe's back-link check avoids an unindexed
+		# scan of the whole Deployment Entry table and a rebuild of the system-wide Dynamic Link map.
+		entry.flags.ignore_links = True
 		entry.cancel()
+
+
+# Desk screens: which offices a user may see
+
+
+def get_user_dzongkhags(user=None):
+	"""None for the Super Admin (every office). Anyone else gets the dzongkhags of their User
+	Permissions on Dzongkhags, which is empty when none have been given."""
+	user = user or frappe.session.user
+	if is_super_admin(user):
+		return None
+	return sorted({perm.get("doc") for perm in get_user_permissions(user).get("Dzongkhags", [])})
+
+
+def get_scope_dzongkhags(dzongkhag=None):
+	"""Dzongkhags an office screen shows for the session user: None means every office. A Dzongkhag
+	filter narrows it; one outside the user's own dzongkhags leaves nothing."""
+	allowed = get_user_dzongkhags()
+	if allowed == []:
+		frappe.throw(
+			_("No dzongkhag is assigned to you. Ask the Super Admin to add a User Permission for Dzongkhags."),
+			frappe.PermissionError,
+			title=_("No Dzongkhag"),
+		)
+	if dzongkhag:
+		return [dzongkhag] if allowed is None or dzongkhag in allowed else []
+	return allowed
+
+
+def office_scope_condition(filters, branch_column):
+	"""SQL condition (" and ...") limiting a report to the offices the user may see and the Dzongkhag
+	and Office filters ask for. Adds the values it uses to filters."""
+	conditions = ""
+	if filters.get("branch"):
+		conditions += f" and {branch_column} = %(branch)s"
+	dzongkhags = get_scope_dzongkhags(filters.get("dzongkhag"))
+	if dzongkhags is not None:
+		if not dzongkhags:
+			return " and 1 = 0"
+		filters["scope_dzongkhags"] = dzongkhags
+		conditions += f" and {branch_column} in (select name from `tabBranch` where dzongkhag in %(scope_dzongkhags)s)"
+	return conditions
+
+
+def viewer_columns(columns):
+	"""Report columns for the session user. Frappe re-filters every report's rows by the viewer's own
+	permissions on each Link column's doctype. A Dzongkhag Coordinator has none on Branch or Desuup, so
+	the report would be refused, and Desuup's home-dzongkhag fields would drop members from other
+	dzongkhags. Rows are already limited to their offices, so for anyone but the Super Admin the links
+	are shown as plain text (records they could not open anyway)."""
+	if is_super_admin():
+		return columns
+	for column in columns:
+		if column.get("fieldtype") == "Link":
+			column["fieldtype"] = "Data"
+			column.pop("options", None)
+	return columns
+
+
+def get_assignment_query_conditions(user=None):
+	"""permission_query_conditions for Office Coordinator Assignment."""
+	dzongkhags = get_user_dzongkhags(user)
+	if dzongkhags is None:
+		return ""
+	if not dzongkhags:
+		return "1 = 0"
+	values = ", ".join(frappe.db.escape(d) for d in dzongkhags)
+	return f"`tabOffice Coordinator Assignment`.branch in (select name from `tabBranch` where dzongkhag in ({values}))"
+
+
+def has_assignment_permission(doc, ptype=None, user=None):
+	"""has_permission for Office Coordinator Assignment: False hides another dzongkhag's office;
+	None leaves the decision to the role permissions."""
+	dzongkhags = get_user_dzongkhags(user)
+	if dzongkhags is None:
+		return None
+	if frappe.db.get_value("Branch", doc.branch, "dzongkhag") not in dzongkhags:
+		return False
+	return None
+
+
+def update_office_dzongkhag(doc, method=None):
+	"""Branch on_update: keep the Dzongkhag shown on its Coordinator Assignments in step with the
+	office's (access itself always reads the Branch)."""
+	frappe.db.sql(
+		"""
+		update `tabOffice Coordinator Assignment` set dzongkhag = %(dzongkhag)s
+		where branch = %(branch)s and ifnull(dzongkhag, '') != ifnull(%(dzongkhag)s, '')
+		""",
+		{"branch": doc.name, "dzongkhag": doc.get("dzongkhag")},
+	)
+
+
+# Search for the Dzongkhag, Office and Desuup filters. Custom queries, so a Dzongkhag Coordinator
+# needs no permission on Dzongkhags, Branch or Desuup and is offered only their own offices.
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def dzongkhag_query(doctype, txt, searchfield, start, page_len, filters):
+	allowed = get_user_dzongkhags()
+	if allowed == []:
+		return []
+	return frappe.db.sql(
+		f"""
+		select name from `tabDzongkhags`
+		where ifnull(disabled, 0) = 0 and name like %(txt)s
+			{"and name in %(allowed)s" if allowed else ""}
+		order by name
+		limit %(start)s, %(page_len)s
+		""",
+		{"txt": f"%{txt}%", "allowed": allowed, "start": start, "page_len": page_len},
+	)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def office_query(doctype, txt, searchfield, start, page_len, filters):
+	dzongkhags = get_scope_dzongkhags((filters or {}).get("dzongkhag"))
+	if dzongkhags == []:
+		return []
+	return frappe.db.sql(
+		f"""
+		select name, dzongkhag from `tabBranch`
+		where ifnull(disabled, 0) = 0 and name like %(txt)s
+			{"and dzongkhag in %(dzongkhags)s" if dzongkhags else ""}
+		order by name
+		limit %(start)s, %(page_len)s
+		""",
+		{"txt": f"%{txt}%", "dzongkhags": dzongkhags, "start": start, "page_len": page_len},
+	)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def office_desuup_query(doctype, txt, searchfield, start, page_len, filters):
+	"""Desuups who are or were members or coordinators of the offices in scope."""
+	filters = frappe._dict(filters or {})
+	scope = office_scope_condition(filters, "x.branch")
+	return frappe.db.sql(
+		f"""
+		select d.name, d.desuup_name
+		from `tabDesuup` d
+		inner join (
+			select desuup, branch from `tabOffice Posting`
+			union
+			select desuup, branch from `tabOffice Coordinator Assignment`
+		) x on x.desuup = d.name
+		where (d.name like %(txt)s or d.desuup_name like %(txt)s) {scope}
+		group by d.name
+		order by d.desuup_name
+		limit %(start)s, %(page_len)s
+		""",
+		dict(filters, txt=f"%{txt}%", start=start, page_len=page_len),
+	)
 
 
 # Scheduler

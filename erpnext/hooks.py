@@ -295,6 +295,9 @@ doc_events = {
 		"on_submit": "erpnext.stock.doctype.material_request.material_request.update_completed_and_requested_qty",
 		"on_cancel": "erpnext.stock.doctype.material_request.material_request.update_completed_and_requested_qty",
 	},
+	"Branch": {
+		"on_update": "erpnext.training_and_skilling.office_attendance.update_office_dzongkhag",
+	},
 	"User": {
 		"after_insert": "frappe.contacts.doctype.contact.contact.update_contact",
 		"validate": "erpnext.setup.doctype.employee.employee.validate_employee_role",
@@ -569,6 +572,8 @@ has_permission = {
 	"Salary Slip": "hrms.payroll.doctype.salary_slip.salary_slip.has_record_permission",
 	"Employee Promotion": "hrms.hr.doctype.employee_promotion.employee_promotion.has_record_permission",
 	"Training Management": "erpnext.training_and_skilling.doctype.training_management.training_management.has_record_permission",
+	# Dzongkhag Coordinators see only their own dzongkhags' offices
+	"Office Coordinator Assignment": "erpnext.training_and_skilling.office_attendance.has_assignment_permission",
 }
 
 permission_query_conditions = {
@@ -592,6 +597,7 @@ permission_query_conditions = {
 	"POS Profile": "erpnext.accounts.doctype.pos_profile.pos_profile.get_permission_query_conditions",
 	"POS Opening Entry": "erpnext.accounts.doctype.pos_opening_entry.pos_opening_entry.get_permission_query_conditions",
 	"POS Closing Entry": "erpnext.accounts.doctype.pos_closing_entry.pos_closing_entry.get_permission_query_conditions",
+	"Office Coordinator Assignment": "erpnext.training_and_skilling.office_attendance.get_assignment_query_conditions",
 }
 
 user_privacy_documents = [

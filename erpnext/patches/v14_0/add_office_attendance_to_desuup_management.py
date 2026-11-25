@@ -2,7 +2,8 @@
 # card inside the existing Desuup Management workspace. That workspace exists only in the
 # database, so the card is added here rather than in a workspace file. The Super Admin only
 # assigns coordinators and reads reports; members are managed by coordinators in the mobile app.
-# Links a user has no permission for are hidden by the desk, so only System Managers see them.
+# Links a user has no permission for are hidden by the desk, so only System Managers and Dzongkhag
+# Coordinators see them.
 
 import json
 
@@ -11,6 +12,8 @@ import frappe
 WORKSPACE = "Desuup Management"
 CARD = "Office Attendance"
 LINKS = [
+	# the office master: the Super Admin sets each office's Dzongkhag here
+	("Office (Branch)", "DocType", "Branch"),
 	("Coordinator Assignment", "DocType", "Office Coordinator Assignment"),
 	("Office Attendance Summary", "Report", "Office Attendance Summary"),
 	("Unmarked Offices", "Report", "Unmarked Offices"),

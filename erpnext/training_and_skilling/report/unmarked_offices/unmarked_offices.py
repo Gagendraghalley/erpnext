@@ -5,32 +5,42 @@ import frappe
 from frappe import _
 from frappe.utils import cint, getdate, today
 
+from erpnext.training_and_skilling.office_attendance import office_scope_condition, viewer_columns
+
 
 def execute(filters=None):
 	filters = frappe._dict(filters or {})
 	on_date = getdate(filters.date or today())
-	return get_columns(), get_data(on_date, cint(filters.only_unmarked))
+	return get_columns(), get_data(on_date, cint(filters.only_unmarked), filters)
 
 
-def get_data(on_date, only_unmarked):
+def get_data(on_date, only_unmarked, filters):
+	# the offices the user may see (a Dzongkhag Coordinator: their own dzongkhags), narrowed by the
+	# Dzongkhag and Office filters
+	values = {"on_date": on_date, "branch": filters.branch, "dzongkhag": filters.dzongkhag}
+	scope = office_scope_condition(values, "op.branch")
+
 	# one row per office with Desuups stationed there on the date; a Desuup has at most one
 	# submitted attendance per date, so the join does not multiply rows
 	offices = frappe.db.sql(
-		"""
+		f"""
 		select op.branch,
+			max(b.dzongkhag) as dzongkhag,
 			count(*) as stationed,
 			count(a.name) as marked,
 			coalesce(sum(a.attendance_for = 'Office' and a.status = 'Present'), 0) as present,
 			coalesce(sum(a.attendance_for = 'Office' and a.status = 'Absent'), 0) as absent
 		from `tabOffice Posting` op
+		left join `tabBranch` b on b.name = op.branch
 		left join `tabDesuup Attendance` a
 			on a.desuup = op.desuup and a.attendance_date = %(on_date)s and a.docstatus = 1
 		where op.from_date <= %(on_date)s
 			and (op.to_date is null or op.to_date >= %(on_date)s)
+			{scope}
 		group by op.branch
-		order by op.branch
+		order by dzongkhag, op.branch
 		""",
-		{"on_date": on_date},
+		values,
 		as_dict=True,
 	)
 	if not offices:
@@ -67,6 +77,7 @@ def get_data(on_date, only_unmarked):
 		data.append(
 			{
 				"branch": o.branch,
+				"dzongkhag": o.dzongkhag,
 				"coordinator": coordinator.desuup,
 				"coordinator_name": coordinator.desuup_name,
 				"stationed": o.stationed,
@@ -111,8 +122,9 @@ def get_branches_on_holiday(branches, on_date):
 
 
 def get_columns():
-	return [
+	return viewer_columns([
 		{"fieldname": "branch", "label": _("Office (Branch)"), "fieldtype": "Link", "options": "Branch", "width": 200},
+		{"fieldname": "dzongkhag", "label": _("Dzongkhag"), "fieldtype": "Link", "options": "Dzongkhags", "width": 130},
 		{"fieldname": "coordinator", "label": _("Coordinator"), "fieldtype": "Link", "options": "Desuup", "width": 150},
 		{"fieldname": "coordinator_name", "label": _("Coordinator Name"), "fieldtype": "Data", "width": 180},
 		{"fieldname": "stationed", "label": _("Stationed"), "fieldtype": "Int", "width": 100},
@@ -121,4 +133,4 @@ def get_columns():
 		{"fieldname": "absent", "label": _("Absent"), "fieldtype": "Int", "width": 90},
 		{"fieldname": "unmarked", "label": _("Unmarked"), "fieldtype": "Int", "width": 100},
 		{"fieldname": "remark", "label": _("Remark"), "fieldtype": "Data", "width": 140},
-	]
+	])

@@ -3,6 +3,7 @@
 
 import frappe
 from frappe import _
+from frappe.model.delete_doc import check_if_doc_is_linked
 from frappe.model.document import Document
 from frappe.utils import cint, cstr, formatdate, get_datetime, get_link_to_form, getdate, nowdate, add_days, get_last_day, get_first_day
 
@@ -36,10 +37,19 @@ class DesuupAttendance(Document):
 	def before_cancel(self):
 		if self.attendance_for == OFFICE:
 			check_office_access(self)
+			# Frappe's own back-link check on cancel also runs check_if_doc_is_dynamically_linked, which
+			# rebuilds a map of every Dynamic Link in the system with SELECT DISTINCT over large tables
+			# (Journal Entry Account, GL Entry...): about 17 s per request on this site. The only Dynamic
+			# Link to Desuup Attendance is Comment, which is never submitted and so never blocks a cancel.
+			# Skip Frappe's check here; on_cancel runs the static link check itself.
+			self.flags.ignore_links = True
 
 	def on_cancel(self):
 		if self.attendance_for == OFFICE:
 			remove_heart_point(self)
+			# the static half of Frappe's check (e.g. a submitted Absence Enquiry still blocks the
+			# cancel), run after remove_heart_point has cancelled the linked Deployment Entry
+			check_if_doc_is_linked(self, method="Cancel")
 
 	def validate_active_desuup(self):
 		if self.attendance_for == "Trainee":
