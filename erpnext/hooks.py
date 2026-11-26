@@ -32,6 +32,9 @@ doctype_js = {
 	"Contact": "public/js/contact.js",
 }
 
+# Role Permissions Manager: type-to-search, plus report and page access
+page_js = {"permission-manager": "public/js/permission_manager.js"}
+
 # fixtures = ['Custom Field', 'Property Setter']
 
 override_doctype_class = {"Address": "erpnext.accounts.custom.address.ERPNextAddress"}
